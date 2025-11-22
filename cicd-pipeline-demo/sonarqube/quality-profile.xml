@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<profile>
+  <name>CI/CD Pipeline Quality Profile</name>
+  <language>js</language>
+  <rules>
+    <!-- Code Smells -->
+    <rule>
+      <repositoryKey>javascript</repositoryKey>
+      <key>S1067</key>
+      <priority>MAJOR</priority>
+      <parameters>
+        <parameter>
+          <key>max</key>
+          <value>3</value>
+        </parameter>
+      </parameters>
+    </rule>
+
+    <!-- Complexity -->
+    <rule>
+      <repositoryKey>javascript</repositoryKey>
+      <key>S3776</key>
+      <priority>CRITICAL</priority>
+      <parameters>
+        <parameter>
+          <key>threshold</key>
+          <value>15</value>
+        </parameter>
+      </parameters>
+    </rule>
+
+    <!-- Security -->
+    <rule>
+      <repositoryKey>javascript</repositoryKey>
+      <key>S2077</key>
+      <priority>CRITICAL</priority>
+    </rule>
+
+    <!-- Bugs -->
+    <rule>
+      <repositoryKey>javascript</repositoryKey>
+      <key>S1116</key>
+      <priority>MINOR</priority>
+    </rule>
+
+    <!-- Duplications -->
+    <rule>
+      <repositoryKey>common-js</repositoryKey>
+      <key>DuplicatedBlocks</key>
+      <priority>MAJOR</priority>
+    </rule>
+  </rules>
+</profile>

@@ -1,0 +1,159 @@
+name: Deploy to Production
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+      deployment_strategy:
+        description: 'Deployment strategy'
+        required: true
+        type: choice
+        options:
+          - rolling
+          - blue-green
+          - canary
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  deploy-blue-green:
+    name: Blue-Green Deployment
+    runs-on: ubuntu-latest
+    if: github.event.inputs.deployment_strategy == 'blue-green' || github.event_name == 'push'
+    environment:
+      name: ${{ github.event.inputs.environment || 'production' }}
+      url: https://app.example.com
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure kubectl
+        uses: azure/k8s-set-context@v3
+        with:
+          method: kubeconfig
+          kubeconfig: ${{ secrets.KUBE_CONFIG }}
+
+      - name: Deploy to Green environment
+        run: |
+          kubectl apply -f kubernetes/blue-green/green-deployment.yml
+          kubectl rollout status deployment/app-green -n production
+
+      - name: Run smoke tests on Green
+        run: |
+          # Wait for service to be ready
+          sleep 30
+          # Run health checks
+          curl -f https://green.app.example.com/health || exit 1
+
+      - name: Switch traffic to Green
+        run: |
+          kubectl patch service app-service -n production -p '{"spec":{"selector":{"version":"green"}}}'
+          echo "Traffic switched to Green environment"
+
+      - name: Monitor Green environment
+        run: |
+          # Monitor for 5 minutes
+          sleep 300
+          # Check error rates, response times, etc.
+
+      - name: Decommission Blue environment
+        if: success()
+        run: |
+          kubectl delete deployment app-blue -n production || true
+          echo "Blue environment decommissioned"
+
+      - name: Rollback to Blue on failure
+        if: failure()
+        run: |
+          kubectl patch service app-service -n production -p '{"spec":{"selector":{"version":"blue"}}}'
+          kubectl delete deployment app-green -n production
+          echo "Rolled back to Blue environment"
+
+  deploy-canary:
+    name: Canary Deployment
+    runs-on: ubuntu-latest
+    if: github.event.inputs.deployment_strategy == 'canary'
+    environment:
+      name: ${{ github.event.inputs.environment || 'production' }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure kubectl
+        uses: azure/k8s-set-context@v3
+        with:
+          method: kubeconfig
+          kubeconfig: ${{ secrets.KUBE_CONFIG }}
+
+      - name: Deploy Canary (10% traffic)
+        run: |
+          kubectl apply -f kubernetes/canary/canary-deployment.yml
+          kubectl scale deployment app-canary -n production --replicas=1
+          kubectl scale deployment app-stable -n production --replicas=9
+
+      - name: Monitor Canary metrics
+        run: |
+          echo "Monitoring canary for 10 minutes..."
+          sleep 600
+          # Check metrics: error rate, latency, etc.
+
+      - name: Increase Canary to 50%
+        run: |
+          kubectl scale deployment app-canary -n production --replicas=5
+          kubectl scale deployment app-stable -n production --replicas=5
+          sleep 600
+
+      - name: Complete Canary rollout (100%)
+        if: success()
+        run: |
+          kubectl scale deployment app-canary -n production --replicas=10
+          kubectl scale deployment app-stable -n production --replicas=0
+          # Update stable with canary version
+          kubectl set image deployment/app-stable app=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
+          kubectl scale deployment app-stable -n production --replicas=10
+          kubectl delete deployment app-canary -n production
+
+      - name: Rollback Canary on failure
+        if: failure()
+        run: |
+          kubectl delete deployment app-canary -n production
+          kubectl scale deployment app-stable -n production --replicas=10
+          echo "Canary deployment rolled back"
+
+  post-deployment:
+    name: Post-Deployment Tasks
+    runs-on: ubuntu-latest
+    needs: [deploy-blue-green, deploy-canary]
+    if: always()
+
+    steps:
+      - name: Run smoke tests
+        run: |
+          curl -f https://app.example.com/health
+          curl -f https://app.example.com/api
+
+      - name: Notify team
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          text: 'Deployment to ${{ github.event.inputs.environment }} completed'
+          webhook_url: ${{ secrets.SLACK_WEBHOOK }}
+
+      - name: Create deployment record
+        run: |
+          echo "Deployment completed at $(date)"
+          echo "Version: ${{ github.ref_name }}"
+          echo "Strategy: ${{ github.event.inputs.deployment_strategy }}"

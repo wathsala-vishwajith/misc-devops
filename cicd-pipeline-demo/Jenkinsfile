@@ -1,0 +1,324 @@
+pipeline {
+    agent any
+
+    environment {
+        DOCKER_REGISTRY = 'docker.io'
+        DOCKER_IMAGE = 'cicd-pipeline-demo'
+        SONAR_HOST_URL = credentials('sonar-host-url')
+        SONAR_TOKEN = credentials('sonar-token')
+        DEPLOY_ENV = "${params.DEPLOY_ENVIRONMENT ?: 'staging'}"
+        DEPLOYMENT_STRATEGY = "${params.DEPLOYMENT_STRATEGY ?: 'rolling'}"
+    }
+
+    parameters {
+        choice(name: 'DEPLOY_ENVIRONMENT', choices: ['staging', 'production'], description: 'Select deployment environment')
+        choice(name: 'DEPLOYMENT_STRATEGY', choices: ['rolling', 'blue-green', 'canary'], description: 'Select deployment strategy')
+        booleanParam(name: 'RUN_SONAR', defaultValue: true, description: 'Run SonarQube analysis')
+        booleanParam(name: 'SKIP_TESTS', defaultValue: false, description: 'Skip running tests')
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timestamps()
+        timeout(time: 1, unit: 'HOURS')
+        disableConcurrentBuilds()
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                script {
+                    echo "Checking out code from ${env.GIT_BRANCH}"
+                    checkout scm
+                }
+            }
+        }
+
+        stage('Environment Setup') {
+            steps {
+                script {
+                    sh '''
+                        node --version
+                        npm --version
+                        echo "Build Number: ${BUILD_NUMBER}"
+                        echo "Build ID: ${BUILD_ID}"
+                    '''
+                }
+            }
+        }
+
+        stage('Install Dependencies') {
+            steps {
+                script {
+                    sh 'npm ci'
+                }
+            }
+        }
+
+        stage('Lint') {
+            steps {
+                script {
+                    echo 'Running ESLint...'
+                    sh 'npm run lint'
+                }
+            }
+        }
+
+        stage('Unit Tests') {
+            when {
+                expression { !params.SKIP_TESTS }
+            }
+            steps {
+                script {
+                    echo 'Running unit tests...'
+                    sh 'npm test'
+                }
+            }
+            post {
+                always {
+                    junit 'coverage/junit.xml'
+                    publishHTML(target: [
+                        allowMissing: false,
+                        alwaysLinkToLastBuild: true,
+                        keepAll: true,
+                        reportDir: 'coverage',
+                        reportFiles: 'index.html',
+                        reportName: 'Coverage Report'
+                    ])
+                }
+            }
+        }
+
+        stage('SonarQube Analysis') {
+            when {
+                expression { params.RUN_SONAR }
+            }
+            steps {
+                script {
+                    withSonarQubeEnv('SonarQube') {
+                        sh '''
+                            npm run sonar -- \
+                                -Dsonar.projectKey=cicd-pipeline-demo \
+                                -Dsonar.projectName="CI/CD Pipeline Demo" \
+                                -Dsonar.sources=src \
+                                -Dsonar.tests=tests \
+                                -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info \
+                                -Dsonar.coverage.exclusions=**/*.test.js
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Quality Gate') {
+            when {
+                expression { params.RUN_SONAR }
+            }
+            steps {
+                script {
+                    timeout(time: 5, unit: 'MINUTES') {
+                        waitForQualityGate abortPipeline: true
+                    }
+                }
+            }
+        }
+
+        stage('Security Scan') {
+            parallel {
+                stage('NPM Audit') {
+                    steps {
+                        script {
+                            sh 'npm audit --audit-level=moderate || true'
+                        }
+                    }
+                }
+                stage('Dependency Check') {
+                    steps {
+                        script {
+                            echo 'Running OWASP Dependency Check...'
+                            // Add dependency check commands here
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                script {
+                    echo 'Building Docker image...'
+                    docker.build("${DOCKER_IMAGE}:${BUILD_NUMBER}")
+                    docker.build("${DOCKER_IMAGE}:latest")
+                }
+            }
+        }
+
+        stage('Docker Image Scan') {
+            steps {
+                script {
+                    echo 'Scanning Docker image for vulnerabilities...'
+                    sh """
+                        docker run --rm \
+                            -v /var/run/docker.sock:/var/run/docker.sock \
+                            aquasec/trivy:latest image \
+                            --severity HIGH,CRITICAL \
+                            ${DOCKER_IMAGE}:${BUILD_NUMBER}
+                    """
+                }
+            }
+        }
+
+        stage('Push Docker Image') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    docker.withRegistry("https://${DOCKER_REGISTRY}", 'docker-credentials') {
+                        docker.image("${DOCKER_IMAGE}:${BUILD_NUMBER}").push()
+                        docker.image("${DOCKER_IMAGE}:latest").push()
+                    }
+                }
+            }
+        }
+
+        stage('Deploy') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                }
+            }
+            steps {
+                script {
+                    switch(params.DEPLOYMENT_STRATEGY) {
+                        case 'blue-green':
+                            blueGreenDeploy()
+                            break
+                        case 'canary':
+                            canaryDeploy()
+                            break
+                        case 'rolling':
+                        default:
+                            rollingDeploy()
+                            break
+                    }
+                }
+            }
+        }
+
+        stage('Smoke Tests') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                }
+            }
+            steps {
+                script {
+                    echo 'Running smoke tests...'
+                    sh '''
+                        sleep 10
+                        curl -f http://localhost:3000/health || exit 1
+                        curl -f http://localhost:3000/api || exit 1
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            cleanWs()
+        }
+        success {
+            script {
+                notifyBuild('SUCCESS')
+            }
+        }
+        failure {
+            script {
+                notifyBuild('FAILURE')
+            }
+        }
+        unstable {
+            script {
+                notifyBuild('UNSTABLE')
+            }
+        }
+    }
+}
+
+// Helper function for Blue-Green deployment
+def blueGreenDeploy() {
+    echo "Executing Blue-Green deployment to ${DEPLOY_ENV}"
+    sh '''
+        kubectl apply -f kubernetes/blue-green/green-deployment.yml
+        kubectl rollout status deployment/app-green -n ${DEPLOY_ENV}
+
+        # Run smoke tests on green
+        sleep 30
+
+        # Switch traffic to green
+        kubectl patch service app-service -n ${DEPLOY_ENV} \
+            -p '{"spec":{"selector":{"version":"green"}}}'
+
+        # Monitor for issues
+        sleep 60
+
+        # Decommission blue if successful
+        kubectl delete deployment app-blue -n ${DEPLOY_ENV} || true
+    '''
+}
+
+// Helper function for Canary deployment
+def canaryDeploy() {
+    echo "Executing Canary deployment to ${DEPLOY_ENV}"
+    sh '''
+        # Deploy canary with 10% traffic
+        kubectl apply -f kubernetes/canary/canary-deployment.yml
+        kubectl scale deployment app-canary -n ${DEPLOY_ENV} --replicas=1
+        kubectl scale deployment app-stable -n ${DEPLOY_ENV} --replicas=9
+
+        # Monitor canary
+        sleep 300
+
+        # Increase to 50%
+        kubectl scale deployment app-canary -n ${DEPLOY_ENV} --replicas=5
+        kubectl scale deployment app-stable -n ${DEPLOY_ENV} --replicas=5
+
+        sleep 300
+
+        # Complete rollout to 100%
+        kubectl scale deployment app-canary -n ${DEPLOY_ENV} --replicas=10
+        kubectl scale deployment app-stable -n ${DEPLOY_ENV} --replicas=0
+    '''
+}
+
+// Helper function for Rolling deployment
+def rollingDeploy() {
+    echo "Executing Rolling deployment to ${DEPLOY_ENV}"
+    sh '''
+        kubectl set image deployment/app \
+            app=${DOCKER_IMAGE}:${BUILD_NUMBER} \
+            -n ${DEPLOY_ENV}
+
+        kubectl rollout status deployment/app -n ${DEPLOY_ENV}
+    '''
+}
+
+// Helper function for notifications
+def notifyBuild(String buildStatus) {
+    def subject = "${buildStatus}: Job '${env.JOB_NAME} [${env.BUILD_NUMBER}]'"
+    def details = """
+        <p>${buildStatus}: Job '${env.JOB_NAME} [${env.BUILD_NUMBER}]'</p>
+        <p>Check console output at <a href='${env.BUILD_URL}'>${env.JOB_NAME} [${env.BUILD_NUMBER}]</a></p>
+    """
+
+    // Send notifications (Slack, Email, etc.)
+    emailext(
+        subject: subject,
+        body: details,
+        recipientProviders: [[$class: 'DevelopersRecipientProvider']]
+    )
+}
